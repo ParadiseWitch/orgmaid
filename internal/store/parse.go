@@ -9,7 +9,10 @@ import (
 
 var (
 	dateHeaderRe = regexp.MustCompile(`^\* ([0-9]{4}-[0-9]{2}-[0-9]{2})$`)
-	itemRe       = regexp.MustCompile(`^\*\* (?:(TODO|DONE) )?(.*?)(\s+:[a-zA-Z0-9_]+(?::[a-zA-Z0-9_]+)*:)?$`)
+	// A tag is any run of characters without a space or a colon, so a Chinese
+	// tag reads like an ASCII one. The trailing region may hold more than one
+	// group — Emacs can leave ":a:  :b:" behind — and parseTags reads them all.
+	itemRe = regexp.MustCompile(`^\*\* (?:(TODO|ING|DONE) )?(.*?)((?:\s+(?::[^\s:]+)+:)+)?$`)
 	// CLOCK: [2026-09-18 四 09:00]--[2026-09-18 四 10:30]
 	clockRe = regexp.MustCompile(`^\s+CLOCK:\s*\[([^\]]+)\](?:--\[([^\]]+)\])?\s*$`)
 	// SCHEDULED: <2026-09-21 六>
@@ -149,13 +152,13 @@ func (j *Journal) mergeDuplicateDays() {
 	j.Days = merged
 }
 
-// parseTags extracts tags from a string like " :tag1:tag2:".
+// parseTags extracts tags from a tag region like " :tag1:tag2:" or
+// " :tag1:  :tag2:". Everything between the colons is a tag; the blanks the
+// groups leave behind are dropped.
 func parseTags(s string) []string {
-	s = strings.TrimSpace(s)
-	parts := strings.Split(s, ":")
 	var tags []string
-	for _, p := range parts {
-		if p != "" {
+	for _, p := range strings.Split(s, ":") {
+		if p = strings.TrimSpace(p); p != "" {
 			tags = append(tags, p)
 		}
 	}

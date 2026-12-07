@@ -59,7 +59,11 @@ func main() {
 
 	colors, notice := palette()
 
-	program := tea.NewProgram(ui.New(journal, day, colors, notice), tea.WithAltScreen())
+	program := tea.NewProgram(ui.New(journal, day, colors, notice),
+		tea.WithAltScreen(),
+		// Cell motion reports the clicks and the wheel the mouse layer reads, and
+		// nothing else: the pointer drifting over the terminal stays the terminal's.
+		tea.WithMouseCellMotion())
 	if _, err := program.Run(); err != nil {
 		fail("%v", err)
 	}

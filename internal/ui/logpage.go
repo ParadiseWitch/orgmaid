@@ -65,6 +65,13 @@ type logState struct {
 	editor    textinput.Model
 	clipboard *store.Item
 
+	// plan holds the reminder rows shown above the day's list, and planCursor is
+	// the one the cursor holds, or -1 when it stands on the day's own rows. The
+	// block is a second list rather than more rows of the day's, because its rows
+	// belong to other days and only borrow this page's columns.
+	plan       []todoEntry
+	planCursor int
+
 	// tensNext is whose turn the next typed digit is: the tens first, then the
 	// ones, so two presses fill one reading.
 	tensNext bool
@@ -72,9 +79,14 @@ type logState struct {
 	// digitCount tracks how many digits have been typed on a date stop (0-4 for MMDD).
 	digitCount int
 
-	// Tag editing state
-	tagEditing bool
-	tagEditor  textinput.Model
+	// Tag editing state. tagComplete holds the candidates the existing tags
+	// offer the tag under the cursor, refreshed on every keystroke.
+	tagEditing  bool
+	tagEditor   textinput.Model
+	tagComplete tagComplete
+
+	// rename is the journal-wide tag rename prompt, nil when it is closed.
+	rename *tagRename
 
 	// Picker popup for SCHEDULED/DEADLINE editing
 	pickerOpen  bool
@@ -82,22 +94,26 @@ type logState struct {
 	pickerField int // which stop opened the picker (fScheduled or fDeadline)
 }
 
-// newLogState starts on the content stop, which is where a row is read from and
-// where the row-level commands live.
+// newLogState starts on the first (index) stop, so horizontal navigation begins
+// at the left edge, and outside the reminder block, which the cursor only enters
+// by walking up from the day's first row.
 func newLogState() logState {
 	editor := textinput.New()
 	editor.Prompt = ""
 	tagEditor := textinput.New()
 	tagEditor.Prompt = "标签: "
-	return logState{field: fContent, tensNext: true, editor: editor, tagEditor: tagEditor}
+	return logState{field: fIndex, tensNext: true, editor: editor, tagEditor: tagEditor, planCursor: -1}
 }
 
 func (a *App) updateLog(k tea.KeyMsg) tea.Cmd {
 	a.status = ""
+	a.refreshPlan()
 
 	switch {
 	case a.log.pickerOpen:
 		return a.updatePicker(k)
+	case a.log.rename != nil:
+		return a.updateTagRename(k)
 	case a.log.tagEditing:
 		return a.updateTagEdit(k)
 	case a.log.editing:
@@ -223,10 +239,12 @@ func (a *App) contentKey(k tea.KeyMsg) tea.Cmd {
 		a.moveItem(1)
 	case tea.KeyUp:
 		a.moveItem(-1)
+	case tea.KeyRight:
+		return a.openPlanDay()
 	case tea.KeyPgDown:
-		a.moveItem(a.listHeight())
+		a.moveItem(a.logListHeight())
 	case tea.KeyPgUp:
-		a.moveItem(-a.listHeight())
+		a.moveItem(-a.logListHeight())
 	case tea.KeyHome:
 		a.gotoItem(0)
 	case tea.KeyEnd:
@@ -292,6 +310,10 @@ func (a *App) rowCommand(r rune) (tea.Cmd, bool) {
 		return a.setDateStop(fDeadline, a.date), true
 	case ',':
 		return a.editTags(), true
+	case 'R':
+		return a.startTagRename(), true
+	case '/':
+		return a.openSearch(), true
 	case 'q':
 		return tea.Quit, true
 	case '?':
@@ -376,6 +398,8 @@ func (a *App) stopKey(k tea.KeyMsg) tea.Cmd {
 
 	measured := timeStop(a.log.field)
 	switch k.Type {
+	case tea.KeyRight:
+		return a.openPlanDay()
 	case tea.KeyUp:
 		if a.log.field == fTodo {
 			a.cycleTodo()
@@ -499,10 +523,10 @@ func (a *App) putStop(item *store.Item, value int) bool {
 }
 
 // clockSlot is the reading a start or end stop writes to. An empty one is
-// created at 00:00 on the current date, which is what the cursor then steps
+// created at 00:00 on the row's own date, which is what the cursor then steps
 // away from.
 func (a *App) clockSlot(item *store.Item) *store.Timestamp {
-	date := a.date
+	date := a.rowDate()
 	if a.log.field == fEndHour || a.log.field == fEndMinute {
 		if item.End == nil {
 			ts, _ := store.TimestampFromDateTime(date, 0, 0)
@@ -567,8 +591,9 @@ func (a *App) setNow() tea.Cmd {
 	}
 
 	now := store.NowTimestamp()
-	// Use the date being viewed, not today
-	ts, _ := store.TimestampFromDateTime(a.date, now.Hour, now.Minute)
+	// Use the row's own date, not the one being viewed: a reminder is another
+	// day's record and its clock has to stay on that day.
+	ts, _ := store.TimestampFromDateTime(a.rowDate(), now.Hour, now.Minute)
 
 	switch l.field {
 	case fStartHour, fStartMinute:
@@ -751,16 +776,34 @@ func (a *App) updateLogEdit(k tea.KeyMsg) tea.Cmd {
 	return cmd
 }
 
+// updateTagEdit handles a key in the tag field. The dropdown is the field's own
+// typeahead: ↑ and ↓ walk its candidates, and Tab is the one key that takes the
+// picked one onto the tag under the cursor, leaving the field open for the next
+// tag. Enter never completes — it saves the field exactly as it stands, so the
+// newline key cannot quietly rewrite a tag — and Esc saves too.
 func (a *App) updateTagEdit(k tea.KeyMsg) tea.Cmd {
 	switch k.Type {
 	case tea.KeyCtrlC:
 		return tea.Quit
-	case tea.KeyEsc, tea.KeyEnter:
+	case tea.KeyEsc:
 		a.commitTagEdit()
+		return nil
+	case tea.KeyEnter:
+		a.commitTagEdit()
+		return nil
+	case tea.KeyTab:
+		a.acceptTagComplete()
+		return nil
+	case tea.KeyUp:
+		a.stepTagChoice(-1)
+		return nil
+	case tea.KeyDown:
+		a.stepTagChoice(1)
 		return nil
 	}
 	var cmd tea.Cmd
 	a.log.tagEditor, cmd = a.log.tagEditor.Update(k)
+	a.refreshTagComplete()
 	return cmd
 }
 
@@ -773,17 +816,16 @@ func (a *App) onTick(now time.Time) tea.Cmd {
 }
 
 func (a *App) enterEdit(atStart bool) tea.Cmd {
-	items := a.items()
-	i := a.log.cursor
-	if i < 0 || i >= len(items) {
+	item := a.focusItem()
+	if item == nil {
 		return nil
 	}
 
 	l := &a.log
 	l.machine.Reset()
 	l.tensNext = true
-	l.editor.SetValue(items[i].Content)
-	l.editor.Width = a.contentWidth()
+	l.editor.SetValue(item.Content)
+	l.editor.Width = a.focusContentWidth()
 	if atStart {
 		l.editor.CursorStart()
 	} else {
@@ -804,11 +846,13 @@ func (a *App) commitEdit() tea.Cmd {
 	}
 
 	l.editing = false
-	l.field = fContent
-	return nil
+	return a.selectStop(fIndex)
 }
 
 func (a *App) insertBelow() tea.Cmd {
+	if a.planRefuse("新建") {
+		return nil
+	}
 	items := a.items()
 	at := a.log.cursor + 1
 	if len(items) == 0 {
@@ -844,6 +888,9 @@ func (a *App) insertBelow() tea.Cmd {
 }
 
 func (a *App) deleteItem() {
+	if a.planRefuse("删除") {
+		return
+	}
 	items := a.items()
 	i := a.log.cursor
 	if i < 0 || i >= len(items) {
@@ -860,6 +907,9 @@ func (a *App) deleteItem() {
 // item being moved stays under the cursor the whole way. delta counts toward the
 // end of the list: +1 moves the item down the screen.
 func (a *App) reorderItem(delta int) {
+	if a.planRefuse("移动") {
+		return
+	}
 	items := a.items()
 	i := a.log.cursor
 	j := i + delta
@@ -874,22 +924,26 @@ func (a *App) reorderItem(delta int) {
 }
 
 func (a *App) copyItem() {
-	items := a.items()
-	i := a.log.cursor
-	if i < 0 || i >= len(items) {
+	item := a.focusItem()
+	if item == nil {
 		return
 	}
-	clone := items[i].Clone()
+	clone := item.Clone()
 	a.log.clipboard = &clone
 
 	// Format item as org-mode text
 	text := formatItem(clone)
 
+	where := "已复制第 " + strconv.Itoa(a.log.cursor+1) + " 项"
+	if entry, ok := a.planEntry(); ok {
+		where = "已复制 " + entry.date + " 的第 " + strconv.Itoa(entry.index+1) + " 项"
+	}
+
 	// Copy to system clipboard
 	if err := clipboard.WriteAll(text); err != nil {
-		a.status = "已复制第 " + strconv.Itoa(i+1) + " 项（剪贴板写入失败）"
+		a.status = where + "（剪贴板写入失败）"
 	} else {
-		a.status = "已复制第 " + strconv.Itoa(i+1) + " 项到剪贴板"
+		a.status = where + "到剪贴板"
 	}
 }
 
@@ -949,47 +1003,35 @@ func (a *App) pasteItem() {
 	a.status = "已粘贴到第 " + strconv.Itoa(len(day.Items)) + " 项"
 }
 
-// cycleTodo cycles the TODO state of the current item: "" → "TODO" → "DONE" → "".
+// cycleTodo walks the status of the current item: 无 → TODO → ING → DONE → 无.
 func (a *App) cycleTodo() {
-	item := a.focusItem()
-	if item == nil {
-		return
+	if item := a.focusItem(); item != nil {
+		a.setTodo(item, store.NextTodo(item.Todo))
 	}
-	switch item.Todo {
-	case "":
-		item.Todo = "TODO"
-		a.status = "标记为待办"
-	case "TODO":
-		item.Todo = "DONE"
-		a.status = "标记为完成"
-	case "DONE":
-		item.Todo = ""
-		a.status = "取消标记"
-	}
-	a.save()
 }
 
-// cycleTodoReverse cycles the TODO state in reverse: "" → "DONE" → "TODO" → "".
+// cycleTodoReverse walks the same ladder backwards: 无 → DONE → ING → TODO → 无.
 func (a *App) cycleTodoReverse() {
-	item := a.focusItem()
-	if item == nil {
-		return
+	if item := a.focusItem(); item != nil {
+		a.setTodo(item, store.PrevTodo(item.Todo))
 	}
-	switch item.Todo {
-	case "":
-		item.Todo = "DONE"
-		a.status = "标记为完成"
-	case "DONE":
-		item.Todo = "TODO"
-		a.status = "标记为待办"
-	case "TODO":
-		item.Todo = ""
+}
+
+// setTodo writes a status keyword and says what the row became.
+func (a *App) setTodo(item *store.Item, todo string) {
+	item.Todo = todo
+	if todo == "" {
 		a.status = "取消标记"
+	} else {
+		a.status = "标记为" + store.TodoLabel(todo)
 	}
 	a.save()
 }
 
-// editTags opens the tag editor for the current item.
+// editTags opens the tag editor for the current item. The cursor lands after a
+// space, at the beginning of an empty tag, so the first character typed starts
+// a new tag: sitting it on the end of an old one would silently extend that tag
+// and leave the completion list with nothing to match.
 func (a *App) editTags() tea.Cmd {
 	item := a.focusItem()
 	if item == nil {
@@ -997,9 +1039,20 @@ func (a *App) editTags() tea.Cmd {
 	}
 	l := &a.log
 	l.tagEditing = true
-	l.tagEditor.SetValue(strings.Join(item.Tags, " "))
-	l.tagEditor.Width = a.width - 10
+	l.tagComplete = tagComplete{}
+
+	value := strings.Join(item.Tags, " ")
+	if value != "" {
+		value += " "
+	}
+	// The field takes what the label, the prompt and the key hint leave of the
+	// bar — the prompt is drawn outside the field's own width — so the hint is
+	// never pushed off the end of a long tag list.
+	l.tagEditor.SetValue(value)
+	l.tagEditor.Width = max(8, a.width-lipgloss.Width(tagEditLabel)-lipgloss.Width(tagEditHint)-
+		lipgloss.Width(l.tagEditor.Prompt)-1)
 	l.tagEditor.CursorEnd()
+	a.refreshTagComplete()
 	return l.tagEditor.Focus()
 }
 
@@ -1021,10 +1074,16 @@ func (a *App) commitTagEdit() {
 		a.save()
 	}
 	l.tagEditing = false
+	l.tagComplete = tagComplete{}
 }
 
-// focusItem is the item the stops read and write, or nil when the day is empty.
+// focusItem is the item the stops read and write. Inside the reminder block it
+// is that row's item, which lives on the day it was logged; otherwise it is a
+// row of the day being viewed. It is nil when the cursor stands on nothing.
 func (a *App) focusItem() *store.Item {
+	if it := a.planItem(); it != nil {
+		return it
+	}
 	day := a.editableDay()
 	i := a.log.cursor
 	if i < 0 || i >= len(day.Items) {
@@ -1040,22 +1099,46 @@ func (a *App) items() []store.Item {
 	return nil
 }
 
-// gotoItem moves the row cursor. A fill cycle belongs to the reading it started
-// on, so landing on another row starts the next digit at the tens again.
+// gotoItem moves the row cursor onto one of the day's own rows, which is also
+// how the cursor leaves the reminder block. A fill cycle belongs to the reading
+// it started on, so landing on another row starts the next digit at the tens
+// again.
 func (a *App) gotoItem(i int) {
+	l := &a.log
+	l.planCursor = -1
 	if n := len(a.items()); n > 0 {
-		a.log.cursor = clamp(i, 0, n-1)
+		l.cursor = clamp(i, 0, n-1)
 	} else {
-		a.log.cursor = 0
+		l.cursor = 0
 	}
-	a.log.tensNext = true
+	l.tensNext = true
 	a.scrollToCursor()
 }
 
-func (a *App) moveItem(delta int) { a.gotoItem(a.log.cursor + delta) }
+// moveItem is j and k, and the arrows that stand in for them. The reminder block
+// sits above the day's rows, so walking up off the first row steps into it and
+// walking down off its last row steps back out onto the rows the reader was on.
+func (a *App) moveItem(delta int) {
+	l := &a.log
+
+	if l.planCursor >= 0 {
+		if next := l.planCursor + delta; next < a.planVisible() {
+			l.planCursor = max(next, 0)
+			return
+		}
+		a.gotoItem(max(l.offset, 0))
+		return
+	}
+
+	if delta < 0 && l.cursor == 0 && a.planVisible() > 0 {
+		l.planCursor = a.planVisible() - 1
+		return
+	}
+	a.gotoItem(l.cursor + delta)
+}
 
 func (a *App) scrollToCursor() {
-	height := a.listHeight()
+	height := a.logListHeight()
 	l := &a.log
 	l.offset = clamp(l.offset, 0, l.cursor)
 	if l.cursor >= l.offset+height {
@@ -1068,13 +1151,15 @@ func (a *App) scrollToCursor() {
 func (a *App) enterDay(date string) {
 	a.date = date
 	a.page = pageLog
-	a.log.field = fContent
+	a.log.field = fIndex
 	a.log.editing = false
 	a.log.machine.Reset()
 	a.log.tensNext = true
 	a.log.editor.Blur()
 	a.log.cursor = 0
 	a.log.offset = 0
+	a.log.plan = nil
+	a.log.planCursor = -1
 }
 
 func (a *App) listHeight() int {
@@ -1082,6 +1167,126 @@ func (a *App) listHeight() int {
 		return h
 	}
 	return 1
+}
+
+// logListHeight is how many of the day's own rows fit on screen. The reminder
+// block spends rows of the same budget — its title, its rows, and the rule that
+// closes it — which is why the two are not equal. Counting only planLines would
+// leave the frame one line taller than the terminal, and every row one line off
+// the cell the pointer and the popups aim at.
+func (a *App) logListHeight() int {
+	band := a.planLines()
+	if band > 0 {
+		band++ // the rule drawn under the block
+	}
+	if h := a.listHeight() - band; h > 1 {
+		return h
+	}
+	return 1
+}
+
+// refreshPlan rebuilds the reminder rows the cursor can stand on. It runs before
+// every key and before every frame, because an edit can move a row out of the
+// block — marking it done takes it away — and a cursor left on a row that is no
+// longer drawn would edit the neighbour it slid into.
+func (a *App) refreshPlan() {
+	l := &a.log
+	l.plan = a.openTodosOn(a.date)
+	if cursor := a.planVisible(); l.planCursor >= cursor {
+		l.planCursor = cursor - 1
+	}
+}
+
+// inBand reports whether the cursor holds a reminder row rather than one of the
+// day's own.
+func (a *App) inBand() bool { return a.log.planCursor >= 0 }
+
+// planVisible is how many reminder rows the block shows. The cap keeps a journal
+// full of undated to-dots from covering the day's own rows.
+func (a *App) planVisible() int {
+	return min(len(a.log.plan), maxPlanRows)
+}
+
+// planLines is the block's height: its title row, the rows it shows, and the
+// line that counts whatever the cap hid.
+func (a *App) planLines() int {
+	visible := a.planVisible()
+	if visible == 0 {
+		return 0
+	}
+	lines := 1 + visible
+	if len(a.log.plan) > visible {
+		lines++
+	}
+	return lines
+}
+
+// planEntry is the reminder row under the cursor.
+func (a *App) planEntry() (todoEntry, bool) {
+	l := &a.log
+	if l.planCursor < 0 || l.planCursor >= len(l.plan) {
+		return todoEntry{}, false
+	}
+	return l.plan[l.planCursor], true
+}
+
+// planItem is the reminder row under the cursor, read back out of the journal.
+// The cached pointer in the entry is not used: a row of another day goes stale
+// the moment that day is rebuilt, and the edit would land nowhere.
+func (a *App) planItem() *store.Item {
+	entry, ok := a.planEntry()
+	if !ok {
+		return nil
+	}
+	return entry.resolve(a.journal())
+}
+
+// rowDate is the day the row under the cursor belongs to. A clock the stops have
+// to invent lands on that day, so editing a reminder cannot move its time into
+// the day being viewed. Planning dates are the exception: S, D and the picker all
+// offer the day being viewed, which is the day the reader is planning for.
+func (a *App) rowDate() string {
+	if entry, ok := a.planEntry(); ok {
+		return entry.date
+	}
+	return a.date
+}
+
+// focusContentWidth is the content column the editor is laid out in. A reminder
+// row spends the end of it on the date the item was logged.
+func (a *App) focusContentWidth() int {
+	w := a.contentWidth()
+	if a.inBand() {
+		w -= planDateTagWidth
+	}
+	if w < 1 {
+		return 1
+	}
+	return w
+}
+
+// planRefuse says the key writes a whole row, which only the day the row belongs
+// to can be told to do, and reports that the cursor stands on a reminder.
+func (a *App) planRefuse(verb string) bool {
+	entry, ok := a.planEntry()
+	if !ok {
+		return false
+	}
+	a.status = "那是 " + entry.date + " 的记录，按 → 打开那天再" + verb
+	return true
+}
+
+// openPlanDay takes the cursor out of the block and onto the row in the day it
+// was logged, which is where the row-level commands all work.
+func (a *App) openPlanDay() tea.Cmd {
+	entry, ok := a.planEntry()
+	if !ok {
+		return nil
+	}
+	a.enterDay(entry.date)
+	a.log.cursor = entry.index
+	a.scrollToCursor()
+	return nil
 }
 
 // contentWidth is the one column that stretches with the terminal. Its floor is
@@ -1096,8 +1301,9 @@ func (a *App) contentWidth() int {
 }
 
 func (a *App) viewLog() string {
+	a.refreshPlan()
 	items := a.items()
-	height := a.listHeight()
+	height := a.logListHeight()
 
 	rows := make([]string, 0, height)
 	if len(items) == 0 {
@@ -1110,13 +1316,27 @@ func (a *App) viewLog() string {
 		rows = append(rows, "")
 	}
 
-	base := lipgloss.JoinVertical(lipgloss.Left,
-		a.renderTitle(),
-		divider(a.width),
+	parts := []string{a.renderTitle(), divider(a.width)}
+	if band := a.planBand(); len(band) > 0 {
+		parts = append(parts, lipgloss.JoinVertical(lipgloss.Left, band...), divider(a.width))
+	}
+	parts = append(parts,
 		lipgloss.JoinVertical(lipgloss.Left, rows...),
 		divider(a.width),
-		a.renderStatus(),
-	)
+		a.renderStatus())
+
+	base := lipgloss.JoinVertical(lipgloss.Left, parts...)
+
+	// The tag dropdown hangs above the status bar, where the field it belongs to
+	// is drawn, so it never covers the row being tagged. Choosing *which* tag to
+	// rename is a question about the whole file instead, so that one gets a popup
+	// in the middle of the screen; the new name it then asks for is an ordinary
+	// typeahead, drawn like the tag editor's.
+	if a.log.rename != nil && a.log.rename.stage == 0 {
+		base = a.overlayTagPicker(base)
+	} else if a.log.tagEditing || a.log.rename != nil {
+		base = a.overlayTagMenu(base)
+	}
 
 	// Overlay picker popup if open
 	if a.log.pickerOpen && a.log.picker != nil {
@@ -1124,6 +1344,34 @@ func (a *App) viewLog() string {
 	}
 
 	return base
+}
+
+// planDateTagWidth is the cells a reminder row spends on the date its item was
+// logged: a space and a canonical date.
+const planDateTagWidth = 1 + len("2026-01-02")
+
+// planBand is the block above the day's rows: the to-do and in-progress work
+// planned on other days whose schedule covers this date. Its rows are drawn with
+// the day's own columns, so the cursor means the same thing in either block.
+func (a *App) planBand() []string {
+	l := &a.log
+	visible := a.planVisible()
+	if visible == 0 {
+		return nil
+	}
+
+	lines := []string{spread(a.width,
+		titleStyle.Render("\uf0ae 今日待办"),
+		dimStyle.Render(fmt.Sprintf("%d 项，来自其他日期的计划", len(l.plan))))}
+
+	for i := 0; i < visible; i++ {
+		lines = append(lines, a.renderPlanRow(i, l.plan[i]))
+	}
+	if hidden := len(l.plan) - visible; hidden > 0 {
+		lines = append(lines, dimStyle.Render(strings.Repeat(" ", colMark)+
+			fmt.Sprintf("另有 %d 项，按 T 查看全部", hidden)))
+	}
+	return lines
 }
 
 // overlayPicker draws the picker popup centered on the screen.
@@ -1186,14 +1434,38 @@ func (a *App) emptyRow() string {
 // as wide as store.FormatDuration output, so the column keeps its shape.
 const noDuration = "--h--m"
 
+// renderRow draws one of the day's own rows.
 func (a *App) renderRow(i int, it store.Item) string {
 	l := &a.log
 	selected := i == l.cursor
+	return a.rowLine(i+1, it, selected, selected && l.editing, a.contentWidth(), "")
+}
+
+// renderPlanRow draws one reminder row. It takes the day's columns whole, so the
+// stop the cursor stands on sits where the reader has learned to look, and adds
+// the date the item was logged: the row is not this day's, and editing it changes
+// the day it belongs to.
+func (a *App) renderPlanRow(i int, entry todoEntry) string {
+	it := entry.resolve(a.journal())
+	if it == nil {
+		return ""
+	}
+	l := &a.log
+	selected := i == l.planCursor
+	return a.rowLine(entry.index+1, *it, selected, selected && l.editing,
+		a.contentWidth()-planDateTagWidth, entry.date)
+}
+
+// rowLine lays out a row of either block. trail is the date a reminder row hangs
+// off the end, and contentWidth is what is left of the stretching column for it,
+// so the two stay in step with the columns around them.
+func (a *App) rowLine(n int, it store.Item, selected, editing bool, contentWidth int, trail string) string {
+	l := &a.log
 
 	// Only the selected row has a stop under the cursor, and the editor owns the
 	// screen while it is open.
 	focus := -1
-	if selected && !l.editing {
+	if selected && !editing {
 		focus = l.field
 	}
 
@@ -1209,29 +1481,30 @@ func (a *App) renderRow(i int, it store.Item) string {
 		mark = "\uf0da"
 	}
 
-	// Render base row with all cells at compact width
-	contentWidth := a.contentWidth()
 	if contentWidth < 1 {
 		contentWidth = 1
 	}
 
+	trailRun := ""
+	if trail != "" {
+		trailRun = run(" "+trail, fg(pal.Dim), ground)
+	}
+
 	row := cell(mark, colMark, lipgloss.Left, fg(pal.Warn), ground) +
 		lipgloss.JoinHorizontal(lipgloss.Top,
-			a.indexCell(i+1, ground, focus == fIndex),
+			a.indexCell(n, ground, focus == fIndex),
 			a.todoCell(it.Todo, ground, false),
 			a.clockCell(it.Start, fg(pal.Start), ground, focus == fStartHour, focus == fStartMinute, " -")+
 				a.clockCell(it.End, fg(pal.End), ground, focus == fEndHour, focus == fEndMinute, "  "),
 			a.durationCell(it, ground, focus == fDurHour, focus == fDurMinute),
-			a.contentCell(it, ground, selected, selected && l.editing, contentWidth),
+			a.contentCell(it, ground, selected, selected && editing, contentWidth),
 			a.schedCell(it.Scheduled, ground, false),
 			a.deadCell(it.Deadline, ground, false),
-		)
+		) + trailRun
 
-	// Overlay expanded cell if needed
-	// Calculate x-positions: mark(2) + index(3) + todo(2) + start(8) + end(8) + duration(8) = 31
-	// content starts at 31, sched after content, dead after sched
-	xTodo := colMark + colIndex // TODO starts after mark and index
-	xSched := colMark + colIndex + colTodo + colTime*2 + colDuration + contentWidth
+	// The columns are the ones rowAt and rowStop put a click on, so the overlay
+	// that lifts one of them out of the row has to agree with them cell for cell.
+	xSched := xContent + contentWidth
 	xDead := xSched + colSched
 
 	switch focus {
@@ -1265,8 +1538,7 @@ func (a *App) renderRow(i int, it store.Item) string {
 		row = overlay(row, expanded, x)
 	case fContent:
 		// Highlight content area with bold text
-		highlighted := a.contentCellHighlighted(it, ground, selected, selected && l.editing, contentWidth)
-		xContent := colMark + colIndex + colTodo + colTime*2 + colDuration
+		highlighted := a.contentCellHighlighted(it, ground, selected, selected && editing, contentWidth)
 		row = overlay(row, highlighted, xContent)
 	}
 
@@ -1281,42 +1553,42 @@ func (a *App) indexCell(n int, ground lipgloss.TerminalColor, active bool) strin
 		choose(active, bg(pal.Field), ground))
 }
 
-// todoCell shows the TODO/DONE status in a compact column.
-// Compact: " T " for TODO, " D " for DONE, empty otherwise.
-// Expanded (when focused): shows " TODO " or " DONE " with space separators.
+// todoInk is how a status keyword is painted: the words for the expanded and
+// compact columns, and the ground they sit on. Every keyword is padded to the
+// same width so the columns keep their shape as a row cycles through them.
+func todoInk(todo string) (text, compact string, color lipgloss.TerminalColor) {
+	switch todo {
+	case "TODO":
+		color = bg("#5b8abf")
+	case "ING":
+		color = bg("#c98a4b")
+	case "DONE":
+		color = bg("#6aaa7a")
+	default:
+		return "", "", transparent
+	}
+	return fmt.Sprintf(" %-4s ", todo), " " + todo[:1] + " ", color
+}
+
+// todoCell shows the status keyword in a compact column.
+// Compact: " T ", " I " or " D ". Expanded (when focused): " TODO " and friends.
 func (a *App) todoCell(todo string, ground lipgloss.TerminalColor, active bool) string {
-	if todo == "" {
-		// Empty todo state
+	text, compact, color := todoInk(todo)
+	if text == "" {
 		if active {
 			return todoExpandable.RenderEmptyExpanded()
 		}
 		return todoExpandable.RenderEmptyCompact(ground)
 	}
 
-	var text, compact string
-	var col lipgloss.TerminalColor
-	var normalBg lipgloss.TerminalColor
-
-	switch todo {
-	case "TODO":
-		text = " TODO "
-		compact = " T "
-		col = fg(pal.Ink)
-		normalBg = bg("#5b8abf")
-	case "DONE":
-		text = " DONE "
-		compact = " D "
-		col = fg(pal.Ink)
-		normalBg = bg("#6aaa7a")
-	}
-
+	col := fg(pal.Ink)
 	if active {
-		// Expanded view - use the area's own color (normalBg) with space separators
-		return todoExpandable.RenderExpanded(text, col, normalBg)
+		// Expanded view - use the keyword's own color with space separators
+		return todoExpandable.RenderExpanded(text, col, color)
 	}
 
 	// Compact view
-	return todoExpandable.RenderCompact(compact, col, normalBg, ground)
+	return todoExpandable.RenderCompact(compact, col, color, ground)
 }
 
 // schedCell shows SCHEDULED in a compact column.
@@ -1425,40 +1697,20 @@ func (a *App) durationCell(it store.Item, ground lipgloss.TerminalColor, hourAct
 // to the brighter of the two text colours, the editor takes over while it is
 // open, and a row with nothing logged says so in the secondary colour.
 func (a *App) contentCell(it store.Item, ground lipgloss.TerminalColor, selected, editing bool, width int) string {
-	col := fg(pal.Text)
-	switch {
-	case editing:
-		col = fg(pal.Editing)
-	case it.Content == "":
-		col = fg(pal.Dim)
-	case selected:
-		col = fg(pal.Selected)
-	}
-
-	if editing {
-		return lipgloss.NewStyle().
-			Width(width).
-			Foreground(col).
-			Background(ground).
-			Render(a.log.editor.View())
-	}
-
-	text := it.Content
-	if text == "" {
-		text = "（无内容）"
-	}
-
-	// Append tags in dim color
-	if len(it.Tags) > 0 {
-		tagStr := "  :" + strings.Join(it.Tags, ":") + ":"
-		text += tagStr
-	}
-
-	return cell(text, width, lipgloss.Left, col, ground)
+	return a.contentText(it, ground, selected, editing, width, false)
 }
 
-// contentCellHighlighted renders the content cell with bold text for highlighting
+// contentCellHighlighted is the same cell with the content in bold, which is how
+// the stop under the cursor picks the row out.
 func (a *App) contentCellHighlighted(it store.Item, ground lipgloss.TerminalColor, selected, editing bool, width int) string {
+	return a.contentText(it, ground, selected, editing, width, true)
+}
+
+// contentText lays the cell out run by run rather than as one styled string:
+// a marker tag carries a colour of its own, and a colour applied over the whole
+// cell would be cancelled by the reset inside it. The cell is padded to width by
+// hand for the same reason, so the row keeps its columns.
+func (a *App) contentText(it store.Item, ground lipgloss.TerminalColor, selected, editing bool, width int, bold bool) string {
 	col := fg(pal.Text)
 	switch {
 	case editing:
@@ -1470,12 +1722,14 @@ func (a *App) contentCellHighlighted(it store.Item, ground lipgloss.TerminalColo
 	}
 
 	if editing {
-		return lipgloss.NewStyle().
+		style := lipgloss.NewStyle().
 			Width(width).
 			Foreground(col).
-			Background(ground).
-			Bold(true).
-			Render(a.log.editor.View())
+			Background(ground)
+		if bold {
+			style = style.Bold(true)
+		}
+		return style.Render(a.log.editor.View())
 	}
 
 	text := it.Content
@@ -1483,19 +1737,21 @@ func (a *App) contentCellHighlighted(it store.Item, ground lipgloss.TerminalColo
 		text = "（无内容）"
 	}
 
-	// Append tags in dim color
-	if len(it.Tags) > 0 {
-		tagStr := "  :" + strings.Join(it.Tags, ":") + ":"
-		text += tagStr
+	line := paint(text, col, ground, bold) + a.tagTrail(it.Tags, col, ground)
+	if gap := width - lipgloss.Width(line); gap > 0 {
+		line += paint(strings.Repeat(" ", gap), col, ground, bold)
 	}
+	return cut(line, width)
+}
 
-	return lipgloss.NewStyle().
-		Width(width).
-		Align(lipgloss.Left).
-		Foreground(col).
-		Background(ground).
-		Bold(true).
-		Render(fit(text, width))
+// paint writes a stretch of the row in one colour, bold when the stop under the
+// cursor asks for it.
+func paint(text string, col, ground lipgloss.TerminalColor, bold bool) string {
+	style := lipgloss.NewStyle().Foreground(col).Background(ground)
+	if bold {
+		style = style.Bold(true)
+	}
+	return style.Render(text)
 }
 
 func (a *App) renderTitle() string {
@@ -1510,11 +1766,25 @@ func (a *App) renderTitle() string {
 	return spread(a.width, left, right)
 }
 
+// The tag bar is the field, a label, and the two keys that work the dropdown.
+// The field is sized from these two runs, so the hint at the end is never the
+// part a long tag list pays for.
+const (
+	tagEditLabel = "\uf02c 标签编辑 | "
+	tagEditHint  = " | Tab 补全，Enter 保存"
+)
+
 func (a *App) renderStatus() string {
 	text := a.stopHints()
 
-	if a.log.tagEditing {
-		text = "\uf02c 标签编辑 | " + a.log.tagEditor.View() + " | Enter 或 Esc 保存"
+	if r := a.log.rename; r != nil {
+		tail := a.renameTail()
+		if r.note != "" {
+			tail = dimStyle.Render(" | ") + warnStyle.Render(r.note)
+		}
+		text = tagRenameLabel + r.field().View() + tail
+	} else if a.log.tagEditing {
+		text = tagEditLabel + a.log.tagEditor.View() + tagEditHint
 	} else if pending := a.pendingText(); pending != "" {
 		text = "[" + pending + "] " + text
 	} else if a.status != "" {
@@ -1536,10 +1806,16 @@ func (a *App) stopHints() string {
 		return "\uf044 编辑 | Enter 或 Esc 完成"
 	}
 
+	// Inside the reminder block the row-level commands that write a whole row do
+	// not apply, so the index and content stops name the key that leaves it instead.
+	if l.planCursor >= 0 && (l.field == fIndex || l.field == fContent) {
+		return "\uf044 计划项 j/k 换项 i 编辑 t 待办 y 复制 → 打开原日志 Tab 换列 q 退出"
+	}
+
 	name := stopNames[l.field]
 	switch l.field {
 	case fContent:
-		return "\uf044 内容 j/k 换项 J/K 挪 i 编辑 o 新建 t 待办 T 全局 , 标签 c 日期 q 退出"
+		return "\uf044 内容 j/k 换项 J/K 挪 i 编辑 o 新建 t 待办 T 全局 , 标签 / 搜索 c 日期 q 退出"
 	case fIndex:
 		return "\uf0cb 序号 j/k 换项 J/K 挪本项 Tab 换列 ? 帮助 Esc 回内容"
 	case fTodo:

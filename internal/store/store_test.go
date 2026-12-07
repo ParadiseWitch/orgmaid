@@ -79,6 +79,54 @@ func TestParseToleratesVariants(t *testing.T) {
 	}
 }
 
+// TestParseReadsEveryTagAtTheEndOfTheLine: a tag is anything between colons
+// that the line holds at its end, Chinese included, and Emacs can leave more
+// than one group there. A colon inside the content is not a tag.
+func TestParseReadsEveryTagAtTheEndOfTheLine(t *testing.T) {
+	input := `* 2026-10-21
+** DONE 包名改为 hothub  :音效资源box四合一:  :hothub:
+** 普通记录 :a:b:
+** 时间 12:30
+** 无标签
+`
+
+	got := Parse([]byte(input))
+	items := got.Days[0].Items
+	want := [][]string{
+		{"音效资源box四合一", "hothub"},
+		{"a", "b"},
+		nil,
+		nil,
+	}
+	contents := []string{"包名改为 hothub", "普通记录", "时间 12:30", "无标签"}
+
+	if len(items) != len(want) {
+		t.Fatalf("parsed %d items, want %d", len(items), len(want))
+	}
+	for i := range want {
+		if items[i].Content != contents[i] {
+			t.Errorf("item %d content = %q, want %q", i, items[i].Content, contents[i])
+		}
+		if !reflect.DeepEqual(items[i].Tags, want[i]) {
+			t.Errorf("item %d tags = %v, want %v", i, items[i].Tags, want[i])
+		}
+	}
+}
+
+// TestJournalTagsCollectsEveryDay covers the pool the tag editor completes
+// from: one of each, across the whole file, in alphabetical order.
+func TestJournalTagsCollectsEveryDay(t *testing.T) {
+	j := Journal{Days: []Day{
+		{Date: "2026-10-20", Items: []Item{{Tags: []string{"work", "bug"}}}},
+		{Date: "2026-10-21", Items: []Item{{Tags: []string{"bug", "音效资源"}}}},
+	}}
+
+	want := []string{"bug", "work", "音效资源"}
+	if got := j.Tags(); !reflect.DeepEqual(got, want) {
+		t.Errorf("Tags() = %v, want %v", got, want)
+	}
+}
+
 func TestParseRejectsImpossibleValues(t *testing.T) {
 	input := `* 2026-13-40
 ** 日期不存在的段落整体忽略

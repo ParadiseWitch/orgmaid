@@ -3,6 +3,7 @@ package store
 import (
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -156,9 +157,108 @@ func (ts Timestamp) ShortDateString() string {
 // Today is the current local date in canonical form.
 func Today() string { return time.Now().Format(DateLayout) }
 
+// NextTodo is the keyword a forward cycle lands on: TODO, ING, DONE, then off.
+func NextTodo(todo string) string {
+	switch todo {
+	case "":
+		return "TODO"
+	case "TODO":
+		return "ING"
+	case "ING":
+		return "DONE"
+	}
+	return ""
+}
+
+// PrevTodo is NextTodo run backwards: off, DONE, ING, then TODO.
+func PrevTodo(todo string) string {
+	switch todo {
+	case "":
+		return "DONE"
+	case "DONE":
+		return "ING"
+	case "ING":
+		return "TODO"
+	}
+	return ""
+}
+
+// todoRank orders statuses in the todo views: open work first, finished last.
+// An item with no keyword but a planning date sits between the two.
+func todoRank(todo string) int {
+	switch todo {
+	case "TODO":
+		return 0
+	case "ING":
+		return 1
+	case "":
+		return 2
+	}
+	return 3
+}
+
+// Open reports whether the item is still on the to-do list.
+func (it Item) Open() bool { return it.Todo == "TODO" || it.Todo == "ING" }
+
+// TodoLabel is the status spoken back to the user.
+func TodoLabel(todo string) string {
+	switch todo {
+	case "TODO":
+		return "待办"
+	case "ING":
+		return "进行中"
+	case "DONE":
+		return "已完成"
+	}
+	return "无标记"
+}
+
+// ActiveOn reports whether date falls inside the item's planning window. A
+// missing bound is unbounded on that side, so an item with neither SCHEDULED
+// nor DEADLINE is always active. Dates compare as canonical YYYY-MM-DD text.
+func (it Item) ActiveOn(date string) bool {
+	if it.Scheduled != nil && date < it.Scheduled.DateString() {
+		return false
+	}
+	if it.Deadline != nil && date > it.Deadline.DateString() {
+		return false
+	}
+	return true
+}
+
+// noPlan sorts a missing reading after every real one.
+const noPlan = "9999-12-31 24:00"
+
+// planKey is a timestamp as the ordering sees it, or the sentinel when unset.
+func planKey(ts *Timestamp) string {
+	if ts == nil {
+		return noPlan
+	}
+	return fmt.Sprintf("%s %02d:%02d", ts.DateString(), ts.Hour, ts.Minute)
+}
+
+// ComparePlan orders two items for the todo views: status first, then the
+// deadline, the scheduled date, and the logged start time. Earlier wins, and a
+// missing value falls behind every real one.
+func ComparePlan(a, b *Item) int {
+	if r := todoRank(a.Todo) - todoRank(b.Todo); r != 0 {
+		return r
+	}
+	for _, pair := range [][2]*Timestamp{
+		{a.Deadline, b.Deadline},
+		{a.Scheduled, b.Scheduled},
+		{a.Start, b.Start},
+	} {
+		if c := strings.Compare(planKey(pair[0]), planKey(pair[1])); c != 0 {
+			return c
+		}
+	}
+	return 0
+}
+
 // Item is one logged entry. Start and End are nil when unset.
 // Scheduled and Deadline are org-mode planning dates.
-// Todo holds the TODO keyword ("TODO", "DONE", or "" for none).
+// Todo holds the TODO keyword ("TODO", "ING", "DONE", or "" for none).
 // Tags holds zero or more org-mode tags.
 type Item struct {
 	Content   string
@@ -287,6 +387,26 @@ func (j *Journal) EnsureDay(date string) int {
 	copy(j.Days[i+1:], j.Days[i:])
 	j.Days[i] = Day{Date: date}
 	return i
+}
+
+// Tags is every tag the journal carries, once each and in alphabetical order.
+// It is the pool the tag editor completes from.
+func (j *Journal) Tags() []string {
+	seen := make(map[string]bool)
+	var out []string
+	for _, day := range j.Days {
+		for _, it := range day.Items {
+			for _, tag := range it.Tags {
+				if tag == "" || seen[tag] {
+					continue
+				}
+				seen[tag] = true
+				out = append(out, tag)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // Weekday is the Chinese weekday name for a canonical date, or empty when the

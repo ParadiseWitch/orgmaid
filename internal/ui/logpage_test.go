@@ -304,16 +304,16 @@ func TestStopsAreNumberedAsTheModelAssumes(t *testing.T) {
 	}
 
 	s := newLogState()
-	if s.field != fContent {
-		t.Errorf("a fresh page starts on %s, want the content stop", stopNames[s.field])
+	if s.field != fIndex {
+		t.Errorf("a fresh page starts on %s, want the index stop", stopNames[s.field])
 	}
 	if s.editing {
 		t.Error("a fresh page is already editing, want the editor closed")
 	}
 }
 
-// TestStopsFormARing starts every case on a fresh page, where the cursor sits on
-// the content stop, and touches only keys a user touches. Nothing here parks: a
+// TestStopsFormARing explicitly starts on the content stop and touches only
+// keys a user touches. Nothing here parks: a
 // press of Tab has to land one stop forward on its own, because the cases that
 // would otherwise agree in both directions do not exist in this table. The keys
 // the redesign retired are covered by the last case: they must move nothing.
@@ -347,6 +347,7 @@ func TestStopsFormARing(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			a := startLog(t, rowOf("甲", "09:00", "10:00"))
+			park(t, a, fContent)
 
 			send(t, a, c.keys...)
 
@@ -363,6 +364,7 @@ func TestStopsFormARing(t *testing.T) {
 
 	t.Run("the stops come in the order the columns are drawn", func(t *testing.T) {
 		a := startLog(t, rowOf("甲", "09:00", "10:00"))
+		park(t, a, fContent)
 		order := []int{fScheduled, fDeadline, fIndex, fTodo, fStartHour, fStartMinute, fEndHour, fEndMinute, fDurHour, fDurMinute, fContent}
 
 		for i, stop := range order {
@@ -1803,7 +1805,7 @@ func TestTheHintBarDescribesTheStopItSitsOn(t *testing.T) {
 		{fEndMinute, "结束 分钟 | ↑ 加 ↓ 减 每次 5 循环 | 数字 s 现在 x 清空 | Tab 换列 Esc 回内容"},
 		{fDurHour, "耗时 小时 | ↑ 加 ↓ 减 每次 1 循环 | 数字 写回结束时间 | Tab 换列 Esc 回内容"},
 		{fDurMinute, "耗时 分钟 | ↑ 加 ↓ 减 每次 5 循环 | 数字 写回结束时间 | Tab 换列 Esc 回内容"},
-		{fContent, "\uf044 内容 j/k 换项 J/K 挪 i 编辑 o 新建 t 待办 T 全局 , 标签 c 日期 q 退出"},
+		{fContent, "\uf044 内容 j/k 换项 J/K 挪 i 编辑 o 新建 t 待办 T 全局 , 标签 / 搜索 c 日期 q 退出"},
 	}
 
 	for _, c := range cases {
@@ -1877,7 +1879,7 @@ func TestTheSelectedRowCarriesTheOnlyGround(t *testing.T) {
 	a := startLog(t, rowOf("甲", "09:00", "10:00"), rowOf("乙", "11:00", "12:00"))
 
 	rows := frameRows(t, a)
-	// When focus is on content (default), the content area is highlighted
+	// The selected row keeps its content colour when focus starts on the index.
 	// Check that the content text is present with the selected color
 	if !strings.Contains(rows[0], fgSeq(t, pal.Selected)) {
 		t.Error("the row the cursor is on does not have the selected color")
@@ -2182,8 +2184,8 @@ func TestEnterDayResetsWhereTheCursorStands(t *testing.T) {
 	if a.date != "2026-09-10" || a.page != pageLog {
 		t.Errorf("showing %s on page %d, want the log page for 2026-09-10", a.date, a.page)
 	}
-	if a.log.field != fContent || a.log.editing {
-		t.Errorf("cursor on %s editing=%v, want the content stop with the editor closed",
+	if a.log.field != fIndex || a.log.editing {
+		t.Errorf("cursor on %s editing=%v, want the index stop with the editor closed",
 			stopNames[a.log.field], a.log.editing)
 	}
 	if a.log.cursor != 0 || a.log.offset != 0 {
@@ -2256,4 +2258,82 @@ func painted(t *testing.T, text, ink, ground string) string {
 
 	rendered := lipgloss.NewStyle().Foreground(fg(ink)).Background(bg(ground)).Render(text)
 	return strings.TrimSuffix(rendered, "\x1b[0m")
+}
+
+func TestHorizontalNavigationStartsAtFirstRegion(t *testing.T) {
+	for _, key := range []rune{'h', 'l'} {
+		t.Run(string(key), func(t *testing.T) {
+			a := startLog(t, rowOf("事项", "09:00", "10:00"))
+			if a.log.field != fIndex {
+				t.Fatalf("initial region = %s, want index", stopNames[a.log.field])
+			}
+			want := fTodo
+			if key == 'h' {
+				want = fDeadline
+			}
+			send(t, a, ch(key))
+			if a.log.field != want {
+				t.Fatalf("after %c: region = %s, want %s", key, stopNames[a.log.field], stopNames[want])
+			}
+			for i := 1; i < stopCount; i++ {
+				send(t, a, ch(key))
+			}
+			if a.log.field != fIndex {
+				t.Fatalf("full lap ended at %s, want index", stopNames[a.log.field])
+			}
+		})
+	}
+}
+
+func TestEnteringDayStartsHorizontalNavigationAtFirstRegion(t *testing.T) {
+	a := startLog(t, rowOf("事项", "09:00", "10:00"))
+	park(t, a, fContent)
+	a.enterDay("2026-09-10")
+	if a.log.field != fIndex {
+		t.Fatalf("day entry region = %s, want index", stopNames[a.log.field])
+	}
+	send(t, a, ch('l'))
+	if a.log.field != fTodo {
+		t.Fatalf("after l: region = %s, want todo", stopNames[a.log.field])
+	}
+}
+
+func TestContentEditReturnsToFirstRegion(t *testing.T) {
+	for _, opener := range []struct {
+		name string
+		keys []stroke
+	}{
+		{"Enter", []stroke{kt(tea.KeyEnter), kt(tea.KeyEnter)}},
+		{"i", typed("i")},
+		{"a", typed("a")},
+		{"o", typed("o")},
+	} {
+		for _, exit := range []tea.KeyType{tea.KeyEnter, tea.KeyEsc} {
+			t.Run(fmt.Sprintf("%s/%d", opener.name, exit), func(t *testing.T) {
+				a := startLog(t, rowOf("事项", "09:00", "10:00"))
+				send(t, a, opener.keys...)
+				if !a.log.editing || a.log.field != fContent {
+					t.Fatal("content editor did not open")
+				}
+				send(t, a, typed("修改")...)
+				wantContent := a.log.editor.Value()
+				send(t, a, kt(exit))
+				if a.log.editing || a.log.field != fIndex {
+					t.Fatalf("after editing: field=%s editing=%v, want index", stopNames[a.log.field], a.log.editing)
+				}
+				if got := a.items()[a.log.cursor].Content; got != wantContent {
+					t.Fatalf("saved content = %q, want %q", got, wantContent)
+				}
+				send(t, a, ch('l'))
+				if a.log.field != fTodo {
+					t.Fatalf("after l: field=%s, want todo", stopNames[a.log.field])
+				}
+				send(t, a, typed("hh")...)
+				if a.log.field != fDeadline {
+					t.Fatalf("after hh: field=%s, want deadline", stopNames[a.log.field])
+				}
+				wantFile(t, a)
+			})
+		}
+	}
 }

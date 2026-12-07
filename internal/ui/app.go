@@ -15,6 +15,7 @@ const (
 	pageLog page = iota
 	pageDates
 	pageTodos
+	pageSearch
 	pageHelp
 )
 
@@ -30,16 +31,23 @@ func tick(after time.Duration) tea.Cmd {
 
 // App is the root model. It owns the journal and routes input to one page.
 type App struct {
-	store  *store.Store
-	page   page
-	date   string
-	status string
+	store        *store.Store
+	page         page
+	date         string
+	status       string
+	markerColors map[string]string
 
 	width, height int
+
+	// lastSpot is where the previous press landed and when it happened, which is
+	// how a second click on one cell is told from two clicks on two cells.
+	lastSpot   spot
+	lastSpotAt time.Time
 
 	log        logState
 	dates      dateState
 	todos      todoState
+	search     searchState
 	helpOffset int
 	helpFrom   helpContext // which page help was opened from
 }
@@ -56,6 +64,7 @@ func New(s *store.Store, date string, colors config.Colors, notice string) *App 
 		status: notice,
 		log:    newLogState(),
 		dates:  newDateState(),
+		search: newSearchState(),
 	}
 }
 
@@ -72,6 +81,9 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tickMsg:
 		return a, a.onTick(time.Time(msg))
 
+	case tea.MouseMsg:
+		return a, a.updateMouse(msg)
+
 	case tea.KeyMsg:
 		if msg.Type == tea.KeyCtrlC {
 			return a, tea.Quit
@@ -83,6 +95,8 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return a, a.updateDates(msg)
 		case pageTodos:
 			return a, a.updateTodos(msg)
+		case pageSearch:
+			return a, a.updateSearch(msg)
 		default:
 			return a, a.updateHelp(msg)
 		}
@@ -99,6 +113,11 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.dates.search, cmd = a.dates.search.Update(msg)
 		return a, cmd
 	}
+	if a.page == pageSearch {
+		var cmd tea.Cmd
+		a.search.field, cmd = a.search.field.Update(msg)
+		return a, cmd
+	}
 	return a, nil
 }
 
@@ -113,6 +132,8 @@ func (a *App) View() string {
 		frame = a.viewDates()
 	case pageTodos:
 		frame = a.viewTodos()
+	case pageSearch:
+		frame = a.viewSearch()
 	case pageHelp:
 		frame = a.viewHelp()
 	default:
